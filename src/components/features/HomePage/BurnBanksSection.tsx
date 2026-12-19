@@ -8,7 +8,7 @@ import {
   Flame,
 } from 'lucide-react';
 import { BURN_BANKS } from '../../../config/burnBanks';
-import { useBurnData } from '../../../hooks/useBurnData';
+import { useTokenPriceUsd } from '../../../hooks/useBurnData';
 import { useKtv2Data } from '../../../hooks/useKtv2Data';
 import LoadingSpinner from '../../common/LoadingSpinner';
 import { formatCompact, formatEth, formatUsd } from '../../../utils/formatters';
@@ -17,9 +17,10 @@ import { formatCompact, formatEth, formatUsd } from '../../../utils/formatters';
 const AggregatedStats: React.FC = () => {
   // Fetch data for all banks
   const bankData = BURN_BANKS.map(token => {
-    const { data: burnData, isLoading: burnLoading } = useBurnData(token, '7d');
+    // Only the token price is shown here, so the burn history is left to the bank page
+    const { data: priceUsd, isLoading: priceLoading } = useTokenPriceUsd(token);
     const { data: ktv2Data, isLoading: ktv2Loading } = useKtv2Data(token);
-    return { token, burnData, ktv2Data, isLoading: burnLoading || ktv2Loading };
+    return { token, priceUsd, ktv2Data, isLoading: priceLoading || ktv2Loading };
   });
 
   const isLoading = bankData.some(d => d.isLoading);
@@ -44,19 +45,15 @@ const AggregatedStats: React.FC = () => {
 
   // Calculate totals and get ETH price once data is available
   const totals = bankData.reduce(
-    (acc, { burnData, ktv2Data }) => {
-      if (burnData?.stats) {
-        acc.totalBurned += burnData.stats.totalBurned;
-        acc.burned7d += burnData.stats.burned7d;
-      }
+    (acc, { priceUsd, ktv2Data }) => {
       if (ktv2Data?.stats) {
         acc.totalDonated += ktv2Data.stats.totalGiven;
         acc.totalStaked += ktv2Data.stats.totalStaked;
         acc.totalBurnedViaBurnBank += ktv2Data.stats.totalBurnedViaKtv2;
         // Calculate USD values
-        if (burnData?.priceUsd) {
-          acc.totalStakedUsd += ktv2Data.stats.totalStaked * burnData.priceUsd;
-          acc.totalBurnedViaBurnBankUsd += ktv2Data.stats.totalBurnedViaKtv2 * burnData.priceUsd;
+        if (priceUsd) {
+          acc.totalStakedUsd += ktv2Data.stats.totalStaked * priceUsd;
+          acc.totalBurnedViaBurnBankUsd += ktv2Data.stats.totalBurnedViaKtv2 * priceUsd;
         }
       }
       if (ktv2Data?.recentWinners) {
@@ -68,8 +65,6 @@ const AggregatedStats: React.FC = () => {
       return acc;
     },
     {
-      totalBurned: 0,
-      burned7d: 0,
       totalDonated: 0,
       totalStaked: 0,
       totalStakedUsd: 0,

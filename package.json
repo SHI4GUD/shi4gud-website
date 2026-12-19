@@ -10,7 +10,8 @@
     "lint:fix": "eslint . --ext .ts,.tsx --fix",
     "format": "prettier --write \"src/**/*.{ts,tsx,css,md}\" --config ./.prettierrc.json",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "update-history": "node scripts/update-ktv2-history.mjs"
   },
   "dependencies": {
     "@portabletext/react": "^3.2.1",

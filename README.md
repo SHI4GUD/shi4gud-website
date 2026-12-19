@@ -83,7 +83,7 @@ Here's how the architecture works:
 *   **Frontend**: The user-facing website is built with React and Vite, with all source code publicly available in this repository.
 *   **Content Management**: Content is managed through a headless CMS backend.
 *   **Data Fetching**: Public content is fetched from the CMS API using TanStack Query for efficient caching and state management.
-*   **Burn Tracker**: Fetches real-time burn data directly from Ethereum via Alchemy/Infura RPCs, with smart caching and ENS resolution.
+*   **Burn Tracker**: Fetches burn and Burn Bank data directly from Ethereum. Free public RPCs are tried first; Alchemy/Infura are only a capped fallback. Past Burn Bank events ship in `public/data/ktv2-history.json`, and each browser caches what it fetched, so visits only request new blocks.
 
 ---
 
@@ -146,8 +146,8 @@ Follow these steps to set up a local development environment.
     *   `VITE_APP_LAUNCH_URL`: The URL that the "Launch App" button links to (typically your dApp).
     *   `VITE_SANITY_PROJECT_ID`: Your Sanity project ID.
     *   `VITE_SANITY_DATASET`: Your Sanity dataset (typically `production` or `development`).
-    *   `VITE_ALCHEMY_API_KEY`: Your Alchemy API key for Ethereum RPC (primary provider).
-    *   `VITE_INFURA_API_KEY`: Your Infura API key for Ethereum RPC (fallback provider).
+    *   `VITE_ALCHEMY_API_KEY`: Your Alchemy API key, used only when the free public RPCs fail (optional).
+    *   `VITE_INFURA_API_KEY`: Your Infura API key, the last fallback (optional).
 
 ### Usage
 
@@ -168,6 +168,7 @@ The application will be available at `http://localhost:5173` (or the port shown 
 | `npm run preview` | Previews the production build locally.               |
 | `npm run lint`    | Lints the codebase using ESLint.                     |
 | `npm run format`  | Formats code using Prettier.                         |
+| `npm run update-history` | Adds new Burn Bank events to `public/data/ktv2-history.json`, so visitors fetch fewer blocks. A GitHub Action (`.github/workflows/update-history.yml`) runs it monthly and commits the file; it can also be started from the Actions tab. |
 
 ---
 

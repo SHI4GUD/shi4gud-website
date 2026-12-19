@@ -1,14 +1,16 @@
-import { formatUnits, parseAbiItem } from 'viem';
+import { decodeEventLog, formatUnits, pad, parseAbiItem, toEventSelector, type Hex } from 'viem';
 import { getViemClient } from '../config/rpcProvider';
 import { BurnBank, BurnDataPoint, BurnTransaction, BurnStats } from '../types/types';
-import { 
-  PRICE_ORACLE_ADDRESS, 
-  WETH_USD_CHAINLINK_ADDRESS, 
+import {
+  PRICE_ORACLE_ADDRESS,
+  WETH_USD_CHAINLINK_ADDRESS,
   getPoolAddress,
   ENABLE_TRANSACTION_FETCHING,
   ENABLE_PRICE_FETCHING,
 } from '../config/burnBanks';
-import { GETLOGS_CHUNK_SIZES } from '../config/rpcLimits';
+import { SAFE_BLOCK_LAG, estimateBlockTimeMs } from '../config/rpcLimits';
+import { resolveEnsNames } from './ensService';
+import { fetchLogs } from './logFetcher';
 
 const ERC20_ABI = [
   {
@@ -30,43 +32,77 @@ const ERC20_ABI = [
 const TRANSFER_EVENT = parseAbiItem(
   'event Transfer(address indexed from, address indexed to, uint256 value)'
 );
+const TRANSFER_TOPIC = toEventSelector(TRANSFER_EVENT);
 
-const ensCache = new Map<string, string | null>();
-const REQUEST_DELAY = 50;
 const BLOCKS_PER_DAY = 7200n;
 
-const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+type BurnLog = { blockNumber: bigint; value: bigint; from: string; txHash: string };
 
-export const resolveEnsName = async (address: string): Promise<string | null> => {
-  const lowerAddress = address.toLowerCase();
-  
-  if (ensCache.has(lowerAddress)) {
-    return ensCache.get(lowerAddress) || null;
-  }
-  
-  const client = getViemClient();
-  
+/**
+ * Burn transfers of the last BURN_CACHE_DAYS days are saved in localStorage, so each
+ * visit only fetches blocks it hasn't seen.
+ */
+const BURN_CACHE_KEY_PREFIX = 'burn_logs_v1_';
+const BURN_CACHE_DAYS = 30; // the longest chart range
+
+/** [block, logIndex, value, from, txHash] */
+type StoredBurn = [number, number, string, string, string];
+
+interface BurnCache {
+  contract: string;
+  burnAddresses: string;
+  /** First and last block covered */
+  fromBlock: number;
+  toBlock: number;
+  /** Oldest first */
+  logs: StoredBurn[];
+}
+
+const loadBurnCache = (token: BurnBank): BurnCache | null => {
   try {
-    await delay(REQUEST_DELAY);
-    const ensName = await client.getEnsName({ address: address as `0x${string}` });
-    ensCache.set(lowerAddress, ensName);
-    return ensName;
+    const raw = localStorage.getItem(`${BURN_CACHE_KEY_PREFIX}${token.id}`);
+    if (!raw) return null;
+    const cache = JSON.parse(raw) as BurnCache;
+    const sameQuery =
+      cache.contract === token.contractAddress.toLowerCase() &&
+      cache.burnAddresses === token.burnAddresses.join(',').toLowerCase();
+    return sameQuery ? cache : null;
   } catch {
-    ensCache.set(lowerAddress, null);
     return null;
   }
 };
 
-const resolveEnsNames = async (addresses: string[]): Promise<Map<string, string | null>> => {
-  const results = new Map<string, string | null>();
-  const uniqueAddresses = [...new Set(addresses.map(a => a.toLowerCase()))];
-  
-  for (const address of uniqueAddresses) {
-    const ens = await resolveEnsName(address);
-    results.set(address, ens);
+const saveBurnCache = (token: BurnBank, cache: BurnCache) => {
+  try {
+    localStorage.setItem(`${BURN_CACHE_KEY_PREFIX}${token.id}`, JSON.stringify(cache));
+  } catch {
+    // localStorage might be full; the next visit fetches again
   }
-  
-  return results;
+};
+
+/** Burn transfers (to any burn address) in [fromBlock, toBlock], in one request per 10k blocks. */
+const fetchBurnTransfers = async (token: BurnBank, fromBlock: number, toBlock: number) => {
+  const { logs, scannedTo } = await fetchLogs({
+    address: token.contractAddress,
+    topics: [TRANSFER_TOPIC, null, token.burnAddresses.map((address) => pad(address).toLowerCase() as Hex)],
+    fromBlock: BigInt(fromBlock),
+    toBlock: BigInt(toBlock),
+  });
+
+  const burns: StoredBurn[] = [];
+  for (const log of logs) {
+    try {
+      const { args } = decodeEventLog({
+        abi: [TRANSFER_EVENT],
+        topics: log.topics as [Hex, ...Hex[]],
+        data: log.data,
+      });
+      burns.push([Number(log.blockNumber), log.logIndex, args.value.toString(), args.from, log.transactionHash]);
+    } catch {
+      // Not a standard Transfer log
+    }
+  }
+  return { burns, scannedTo: Number(scannedTo) };
 };
 
 export const fetchBurnedBalance = async (token: BurnBank): Promise<bigint> => {
@@ -89,109 +125,47 @@ export const fetchBurnedBalance = async (token: BurnBank): Promise<bigint> => {
   }
 };
 
-const fetchBurnLogs = async (
-  token: BurnBank,
-  days: number
-): Promise<Array<{ blockNumber: bigint; value: bigint; from: string; txHash: string }>> => {
-  const client = getViemClient();
-  const latestBlock = await client.getBlockNumber();
-  
-  const totalBlocks = BLOCKS_PER_DAY * BigInt(days);
-  const fromBlock = latestBlock - totalBlocks > 0n ? latestBlock - totalBlocks : 0n;
-  
-  const allLogs: Array<{ blockNumber: bigint; value: bigint; from: string; txHash: string }> = [];
-  
-  for (const burnAddress of token.burnAddresses) {
-    try {
-      const logs = await client.getLogs({
-        address: token.contractAddress,
-        event: TRANSFER_EVENT,
-        args: { to: burnAddress },
-        fromBlock,
-        toBlock: latestBlock,
-      });
-      
-      for (const log of logs) {
-        allLogs.push({
-          blockNumber: log.blockNumber!,
-          value: log.args.value!,
-          from: log.args.from!,
-          txHash: log.transactionHash!,
-        });
-      }
-    } catch {
-      return fetchBurnLogsChunked(token, latestBlock, fromBlock);
-    }
-  }
-  
-  return allLogs;
-};
+/** Burn transfers of the last `days` days, using and updating the localStorage cache. */
+const fetchBurnLogs = async (token: BurnBank, days: number, latestBlock: bigint): Promise<BurnLog[]> => {
+  const target = Number(latestBlock - SAFE_BLOCK_LAG);
+  const keepFrom = Math.max(0, target - Number(BLOCKS_PER_DAY) * BURN_CACHE_DAYS);
+  const wantFrom = Math.max(0, target - Number(BLOCKS_PER_DAY) * days);
 
-/** Fetch logs for a block range; retries with smaller chunks (10k→2k→500) on failure */
-const fetchBurnLogsForRange = async (
-  token: BurnBank,
-  fromBlock: bigint,
-  toBlock: bigint,
-  chunkSizeIndex: number = 0
-): Promise<Array<{ blockNumber: bigint; value: bigint; from: string; txHash: string }>> => {
-  const client = getViemClient();
-  const chunkSize = BigInt(GETLOGS_CHUNK_SIZES[chunkSizeIndex] ?? 500);
-  const rangeBlocks = toBlock - fromBlock + 1n;
-
-  if (rangeBlocks <= chunkSize) {
-    const allLogs: Array<{ blockNumber: bigint; value: bigint; from: string; txHash: string }> = [];
-    let failed = false;
-    for (const burnAddress of token.burnAddresses) {
-      try {
-        await delay(REQUEST_DELAY);
-        const logs = await client.getLogs({
-          address: token.contractAddress,
-          event: TRANSFER_EVENT,
-          args: { to: burnAddress },
-          fromBlock,
-          toBlock,
-        });
-        for (const log of logs) {
-          allLogs.push({
-            blockNumber: log.blockNumber!,
-            value: log.args.value!,
-            from: log.args.from!,
-            txHash: log.transactionHash!,
-          });
-        }
-      } catch {
-        failed = true;
-        break;
-      }
-    }
-    if (failed && chunkSizeIndex < GETLOGS_CHUNK_SIZES.length - 1) {
-      const mid = fromBlock + (toBlock - fromBlock) / 2n;
-      const [a, b] = await Promise.all([
-        fetchBurnLogsForRange(token, fromBlock, mid, chunkSizeIndex + 1),
-        fetchBurnLogsForRange(token, mid + 1n, toBlock, chunkSizeIndex + 1),
-      ]);
-      return [...a, ...b];
-    }
-    return allLogs;
+  let cache = loadBurnCache(token);
+  if (cache && cache.toBlock < keepFrom) cache = null; // too old to extend
+  if (!cache) {
+    cache = {
+      contract: token.contractAddress.toLowerCase(),
+      burnAddresses: token.burnAddresses.join(',').toLowerCase(),
+      fromBlock: wantFrom,
+      toBlock: wantFrom - 1,
+      logs: [],
+    };
   }
 
-  const allLogs: Array<{ blockNumber: bigint; value: bigint; from: string; txHash: string }> = [];
-  let currentFrom = fromBlock;
-  while (currentFrom <= toBlock) {
-    const currentTo = currentFrom + chunkSize - 1n > toBlock ? toBlock : currentFrom + chunkSize - 1n;
-    const chunkLogs = await fetchBurnLogsForRange(token, currentFrom, currentTo, chunkSizeIndex);
-    allLogs.push(...chunkLogs);
-    currentFrom = currentTo + 1n;
+  // Blocks newer than the cache
+  if (cache.toBlock < target) {
+    const newer = await fetchBurnTransfers(token, cache.toBlock + 1, target);
+    cache.logs.push(...newer.burns);
+    cache.toBlock = Math.max(cache.toBlock, newer.scannedTo);
   }
-  return allLogs;
-};
 
-const fetchBurnLogsChunked = async (
-  token: BurnBank,
-  latestBlock: bigint,
-  fromBlock: bigint
-): Promise<Array<{ blockNumber: bigint; value: bigint; from: string; txHash: string }>> => {
-  return fetchBurnLogsForRange(token, fromBlock, latestBlock, 0);
+  // Blocks older than the cache, when a longer range is asked for
+  if (wantFrom < cache.fromBlock) {
+    const older = await fetchBurnTransfers(token, wantFrom, cache.fromBlock - 1);
+    if (older.scannedTo === cache.fromBlock - 1) {
+      cache.logs.unshift(...older.burns);
+      cache.fromBlock = wantFrom;
+    }
+  }
+
+  cache.logs = cache.logs.filter(([block]) => block >= keepFrom);
+  cache.fromBlock = Math.max(cache.fromBlock, keepFrom);
+  saveBurnCache(token, cache);
+
+  return cache.logs
+    .filter(([block]) => block >= wantFrom)
+    .map(([block, , value, from, txHash]) => ({ blockNumber: BigInt(block), value: BigInt(value), from, txHash }));
 };
 
 const aggregateBurnsByDay = (
@@ -263,42 +237,24 @@ const aggregateBurnsByHour = (
 };
 
 const buildTransactionsFromLogs = async (
-  logs: Array<{ blockNumber: bigint; value: bigint; from: string; txHash: string }>,
+  logs: BurnLog[],
   token: BurnBank,
+  latestBlock: bigint,
   limit: number = 20
 ): Promise<BurnTransaction[]> => {
-  const client = getViemClient();
-  
-  const sortedLogs = logs
+  const sortedLogs = [...logs]
     .sort((a, b) => Number(b.blockNumber) - Number(a.blockNumber))
     .slice(0, limit);
 
   if (sortedLogs.length === 0) return [];
 
-  const uniqueBlocks = [...new Set(sortedLogs.map(log => log.blockNumber))];
-  const fromAddresses = sortedLogs.map(log => log.from);
-  
-  const [blockResults, ensNames] = await Promise.all([
-    Promise.all(uniqueBlocks.map(blockNum => 
-      client.getBlock({ blockNumber: blockNum }).catch(() => null)
-    )),
-    resolveEnsNames(fromAddresses),
-  ]);
-
-  const blockTimestamps = new Map<bigint, number>();
-  uniqueBlocks.forEach((blockNum, i) => {
-    if (blockResults[i]) {
-      blockTimestamps.set(blockNum, Number(blockResults[i]!.timestamp) * 1000);
-    }
-  });
+  const ensNames = await resolveEnsNames(sortedLogs.map(log => log.from));
 
   const transactions: BurnTransaction[] = [];
   for (const log of sortedLogs) {
-    const timestamp = blockTimestamps.get(log.blockNumber);
-    if (!timestamp) continue;
-
     const amount = Number(formatUnits(log.value, token.decimals));
-    const date = new Date(timestamp);
+    // Estimated from the block number (no request per block); off by minutes, at most about an hour
+    const date = new Date(estimateBlockTimeMs(log.blockNumber, latestBlock));
 
     transactions.push({
       txHash: log.txHash,
@@ -325,30 +281,32 @@ export const fetchTokenPriceUsd = async (token: BurnBank): Promise<number | null
     const poolAddress = getPoolAddress(token.id);
     if (!poolAddress) return null;
 
-    const priceInWeth = await client.readContract({
-      address: PRICE_ORACLE_ADDRESS,
-      abi: [{
-        inputs: [{ name: 'poolAddr', type: 'address' }],
-        name: 'price',
-        outputs: [{ name: '', type: 'uint256' }],
-        stateMutability: 'view',
-        type: 'function',
-      }],
-      functionName: 'price',
-      args: [poolAddress],
-    });
-
-    const ethUsdPrice = await client.readContract({
-      address: WETH_USD_CHAINLINK_ADDRESS,
-      abi: [{
-        inputs: [],
-        name: 'latestAnswer',
-        outputs: [{ name: '', type: 'int256' }],
-        stateMutability: 'view',
-        type: 'function',
-      }],
-      functionName: 'latestAnswer',
-    });
+    // Read together so they share one multicall
+    const [priceInWeth, ethUsdPrice] = await Promise.all([
+      client.readContract({
+        address: PRICE_ORACLE_ADDRESS,
+        abi: [{
+          inputs: [{ name: 'poolAddr', type: 'address' }],
+          name: 'price',
+          outputs: [{ name: '', type: 'uint256' }],
+          stateMutability: 'view',
+          type: 'function',
+        }],
+        functionName: 'price',
+        args: [poolAddress],
+      }),
+      client.readContract({
+        address: WETH_USD_CHAINLINK_ADDRESS,
+        abi: [{
+          inputs: [],
+          name: 'latestAnswer',
+          outputs: [{ name: '', type: 'int256' }],
+          stateMutability: 'view',
+          type: 'function',
+        }],
+        functionName: 'latestAnswer',
+      }),
+    ]);
 
     const priceInWethNumber = Number(formatUnits(priceInWeth, 18));
     const ethUsdNumber = Number(ethUsdPrice) / 1e8;
@@ -406,27 +364,27 @@ export const fetchAllBurnData = async (
   priceUsd: number | null;
 }> => {
   const client = getViemClient();
-  
-  const burnedBalanceRaw = await fetchBurnedBalance(token);
+
+  // Started together so the contract reads share one multicall
+  const [burnedBalanceRaw, latestBlock, priceUsd] = await Promise.all([
+    fetchBurnedBalance(token),
+    client.getBlockNumber(),
+    ENABLE_PRICE_FETCHING ? fetchTokenPriceUsd(token) : Promise.resolve(null),
+  ]);
   const totalBurned = Number(formatUnits(burnedBalanceRaw, token.decimals));
 
   const fetchDays = Math.max(days, 7);
-  const latestBlock = await client.getBlockNumber();
-  const logs = await fetchBurnLogs(token, fetchDays);
-  
+  const logs = await fetchBurnLogs(token, fetchDays, latestBlock);
+
   const dailyBurns = aggregateBurnsByDay(logs, latestBlock, token.decimals, fetchDays);
-  
-  const hourlyBurns = days === 1 
+
+  const hourlyBurns = days === 1
     ? aggregateBurnsByHour(logs, latestBlock, token.decimals)
     : new Map<string, number>();
 
-  const transactions = ENABLE_TRANSACTION_FETCHING 
-    ? await buildTransactionsFromLogs(logs, token, 20) 
+  const transactions = ENABLE_TRANSACTION_FETCHING
+    ? await buildTransactionsFromLogs(logs, token, latestBlock, 20)
     : [];
-
-  const priceUsd = ENABLE_PRICE_FETCHING 
-    ? await fetchTokenPriceUsd(token) 
-    : null;
 
   const now = new Date();
   const todayKey = now.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
